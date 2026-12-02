@@ -9,6 +9,8 @@
 #   ./lab.sh run <tamanho> [variante...]          mede com hyperfine e grava em results/
 #   ./lab.sh report <pasta-de-resultado>          tabela em Markdown
 #   ./lab.sh variants                             lista as variantes disponíveis nesta máquina
+#   ./lab.sh service-verify                       roda as suítes e confere o contrato HTTP
+#   ./lab.sh service-run                          mede o ciclo de desenvolvimento de Go e Rust
 set -euo pipefail
 
 LAB=$(cd "$(dirname "$0")" && pwd)
@@ -106,6 +108,13 @@ version_of() {
   case $l in c) c_version "$1" ;; rust) rust_version "$1" ;; *) "${l}_version" ;; esac 2>&1 | head -1
 }
 
+machine_metadata() {
+  echo "host: $(hostname -s)"
+  echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
+  echo "nproc: $(nproc)"
+  echo "date: $(date -Is)"
+}
+
 cmd_run() {
   local size=${1:?tamanho, ex.: 10x50}; shift
   local variants=("$@") out v d self="$LAB/lab.sh"
@@ -113,8 +122,7 @@ cmd_run() {
   [ -d "$LAB/work/$size" ] || die "work/$size não existe; rode ./lab.sh gen primeiro"
   out="$LAB/results/$(date +%Y-%m-%d)-$(hostname -s)-$size"
   mkdir -p "$out"
-  { echo "host: $(hostname -s)"; echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
-    echo "nproc: $(nproc)"; echo "date: $(date -Is)"; } > "$out/machine.txt"
+  machine_metadata > "$out/machine.txt"
   for v in "${variants[@]}"; do
     available "$v" || { echo "pulando $v (ferramenta ausente)"; continue; }
     d=$(workdir "$size" "$v")
@@ -133,6 +141,152 @@ cmd_run() {
   echo "resultados em ${out#"$LAB"/}"
 }
 
+cmd_service_edit() {
+  local d=$1 lang=$2 action=$3 file expression suffix line original pattern replacement step=0
+  case $lang in
+    go) file="$d/internal/pricing/pricing.go"; expression='invalidPrice := priceCents'; suffix='' ;;
+    rust) file="$d/src/pricing.rs"; expression='let invalid_price = price_cents'; suffix=';' ;;
+    *) die "linguagem de serviço inválida: $lang" ;;
+  esac
+  line=$(grep -F '// EDIT-SERVICE' "$file") || die "marcador de serviço ausente em $file"
+  [[ $line != *$'\n'* ]] || die "mais de um marcador de serviço em $file"
+  line=${line#"${line%%[![:blank:]]*}"}
+  original="$expression < 1$suffix // EDIT-SERVICE"
+  pattern="^$expression <= ([1-9][0-9]*) - ([1-9][0-9]*)$suffix // EDIT-SERVICE\$"
+  if [ "$line" != "$original" ]; then
+    [[ $line =~ $pattern && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] ||
+      die "edição de serviço desconhecida em $file"
+    step=${BASH_REMATCH[1]}
+  fi
+  case $action in
+    apply) ((step == 0)) || return 0; step=1 ;;
+    revert) ((step != 0)) || return 0; step=0 ;;
+    next) step=$((step + 1)) ;;
+    *) die "ação de edição inválida: $action" ;;
+  esac
+  # Cada texto deve ser novo para evitar acertos no cache de compilação do Go.
+  replacement=$original
+  if ((step > 0)); then replacement="$expression <= $step - $step$suffix // EDIT-SERVICE"; fi
+  sed -i "s|$line\$|$replacement|" "$file"
+}
+
+# Uma instância descartável por execução, com porta local escolhida pelo Docker.
+service_db_up() {
+  compose=(docker compose -f "$LAB/services/docker-compose.yml" -p "compile-lab-$BASHPID-$RANDOM")
+  "${compose[@]}" up -d --wait --wait-timeout 60
+  local address
+  address=$("${compose[@]}" port postgres 5432)
+  [[ $address =~ ^127\.0\.0\.1:[0-9]+$ ]] || die "endereço do Postgres inesperado: $address"
+  export DATABASE_URL="postgres://items:items@$address/items?sslmode=disable"
+}
+
+service_cleanup() {
+  if (( ${#compose[@]} )); then "${compose[@]}" down -v || true; fi
+  rm -rf "$tmp"
+}
+
+cmd_service_verify() (
+  local tmp compose=()
+  tmp=$(mktemp -d)
+  trap service_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  service_db_up
+  (cd "$LAB/services/go-items" && go test -count=1 -v ./... && go build -o "$tmp/go-items" .)
+  (cd "$LAB/services/rust-items" && export CARGO_TARGET_DIR="$PWD/target" &&
+    cargo +stable test --locked -- --nocapture && cargo +stable build --locked)
+  "$LAB/services/contract_test.sh" "$tmp/go-items" "$LAB/services/rust-items/target/debug/rust-items"
+)
+
+cmd_service_clean() (
+  local d=$1 lang=$2
+  case $lang in
+    go)
+      cd "$d"
+      export GOFLAGS= GOWORK=off GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+      go_clean "$d"
+      rm -rf "$d/test-bin"
+      ;;
+    rust) rust_clean "$d" ;;
+    *) die "linguagem de serviço inválida: $lang" ;;
+  esac
+)
+
+cmd_service_cycle() (
+  local d=$1 lang=$2 scenario=$3
+  cd "$d"
+  case $lang in
+    go)
+      export GOCACHE="$d/gocache" GOFLAGS= GOWORK=off GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+      go_build "$d"
+      case $scenario in
+        clean | noop) go test -c -o "$d/test-bin/" ./... ;;
+        incr) go test -count=1 ./internal/pricing ;;
+        incr-test-all) go test -count=1 ./... ;;
+        *) die "ciclo de serviço inválido: $scenario" ;;
+      esac
+      ;;
+    rust)
+      export CARGO_TARGET_DIR="$d/target" CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=
+      cargo +stable build --offline --locked -q
+      case $scenario in
+        clean | noop) cargo +stable test --offline --locked --no-run -q ;;
+        incr) cargo +stable test --offline --locked --lib -q ;;
+        incr-test-all) cargo +stable test --offline --locked -q ;;
+        *) die "ciclo de serviço inválido: $scenario" ;;
+      esac
+      ;;
+    *) die "linguagem de serviço inválida: $lang" ;;
+  esac
+)
+
+cmd_service_run() (
+  local tmp compose=() out lang variant d scenario runs prepare command
+  local self="$LAB/lab.sh" source_dir="$LAB/services"
+  mkdir -p "$LAB/work"
+  tmp=$(mktemp -d "$LAB/work/service.XXXXXX")
+  trap service_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # As edições e os caches ficam nas cópias, mesmo se uma medição falhar.
+  mkdir "$tmp/go-items" "$tmp/rust-items"
+  cp -a "$source_dir"/go-items/{go.mod,go.sum,main.go,internal} "$tmp/go-items/"
+  cp -a "$source_dir"/rust-items/{Cargo.toml,Cargo.lock,build.rs,migrations,src,tests} "$tmp/rust-items/"
+  (cd "$tmp/go-items" && GOFLAGS= GOWORK=off GOTOOLCHAIN=local go mod download)
+  (cd "$tmp/rust-items" && cargo +stable fetch --locked)
+  service_db_up
+
+  out="$LAB/results/$(date +%Y-%m-%d)-$(hostname -s)-service"
+  mkdir -p "$out"
+  machine_metadata > "$out/machine.txt"
+  : > "$out/versions.txt"
+  for lang in go rust; do
+    d="$tmp/$lang-items"
+    variant=$lang
+    if [ "$lang" = rust ]; then variant=rust-llvm; fi
+    echo "== $variant: $(version_of "$variant")" | tee -a "$out/versions.txt"
+    for scenario in clean noop incr incr-test-all; do
+      local setup=(--warmup 1)
+      runs=${RUNS_INCR:-10}
+      case $scenario in
+        clean)
+          runs=${RUNS_CLEAN:-5}
+          printf -v prepare '%q ' "$self" _service-clean "$d" "$lang"
+          setup=(--prepare "$prepare")
+          ;;
+        incr | incr-test-all)
+          printf -v prepare '%q ' "$self" _service-edit "$d" "$lang" next
+          setup+=(--prepare "$prepare")
+          ;;
+      esac
+      printf -v command '%q ' "$self" _service-cycle "$d" "$lang" "$scenario"
+      hyperfine -N --style basic --metrics time_wall_clock,instructions,memory_peak_resident \
+        --runs "$runs" "${setup[@]}" --export-json "$out/$variant-$scenario.json" "$command"
+    done
+  done
+  echo "resultados em ${out#"$LAB"/}"
+)
+
 # Mediana de um campo das medições do hyperfine 2 (o JSON dele não traz mais a mediana pronta).
 median_of() {
   jq -r --arg k "$2" '[.results[0].measurements[][$k].value] | sort
@@ -142,20 +296,26 @@ median_of() {
 # Instruções de CPU variam bem menos que o tempo de relógio numa máquina com outras cargas:
 # METRIC=instructions troca as colunas de cenário de segundos para bilhões de instruções.
 cmd_report() {
-  local dir=${1:?pasta de resultado} v s f scenarios=(clean noop incr) leaf_col="" incr_col="mudou 1 linha"
+  local dir=${1:?pasta de resultado} v s f scenarios=(clean noop incr) extra_col="" incr_col="mudou 1 linha"
   local key=time_wall_clock unit=s div=1
   if [ "${METRIC:-time}" = instructions ]; then key=instructions unit=bi div=1000000000; fi
   [ -d "$dir" ] || dir="$LAB/results/$dir"
-  if compgen -G "$dir/*-leaf.json" >/dev/null; then
+  if [[ ${dir%/} == *-service ]] || compgen -G "$dir/*-incr-test-all.json" >/dev/null; then
+    scenarios+=(incr-test-all)
+    extra_col=" edição e suíte completa ($unit) |"
+    incr_col="edição e testes unitários"
+  elif compgen -G "$dir/*-leaf.json" >/dev/null; then
     scenarios+=(leaf)
-    leaf_col=" mudou a folha ($unit) |"
+    extra_col=" mudou a folha ($unit) |"
     incr_col="mudou a base"
   fi
-  echo "| variante | limpo ($unit) | sem mudança ($unit) | $incr_col ($unit) |$leaf_col RAM pico, limpo (MiB) | instruções, limpo (bi) |"
-  echo "|---|---:|---:|---:|${leaf_col:+---:|}---:|---:|"
+  echo "| variante | limpo ($unit) | sem mudança ($unit) | $incr_col ($unit) |$extra_col RAM pico, limpo (MiB) | instruções, limpo (bi) |"
+  echo "|---|---:|---:|---:|${extra_col:+---:|}---:|---:|"
   for v in "${ALL_VARIANTS[@]}"; do
-    # Variante ainda rodando deixa o JSON pela metade: pula até ele ficar válido.
-    jq -e . "$dir/$v-incr.json" >/dev/null 2>&1 || continue
+    # A variante aparece quando todos os JSONs estiverem disponíveis e válidos.
+    for s in "${scenarios[@]}"; do
+      jq -e . "$dir/$v-$s.json" >/dev/null 2>&1 || continue 2
+    done
     printf '| %s' "$v"
     for s in "${scenarios[@]}"; do
       f=$(median_of "$dir/$v-$s.json" "$key")
@@ -173,10 +333,15 @@ case ${1:-} in
   gen-multi) shift; cmd_gen_multi "$@" ;;
   verify) shift; cmd_verify "$@" ;;
   run) shift; cmd_run "$@" ;;
+  service-verify) cmd_service_verify ;;
+  service-run) cmd_service_run ;;
   report) shift; cmd_report "$@" ;;
   variants) for v in "${ALL_VARIANTS[@]}"; do available "$v" && echo "$v" || echo "$v (ausente)"; done ;;
   _build) cmd_build "$2" "$3" ;;
   _clean) cmd_clean "$2" "$3" ;;
   _edit) cmd_edit "$2" "$3" "${4:-base}" ;;
-  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 64 ;;
+  _service-edit) cmd_service_edit "$2" "$3" "$4" ;;
+  _service-clean) cmd_service_clean "$2" "$3" ;;
+  _service-cycle) cmd_service_cycle "$2" "$3" "$4" ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 64 ;;
 esac
