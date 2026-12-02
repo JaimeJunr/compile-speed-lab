@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq)]
-pub(crate) enum PricingError {
+pub enum PricingError {
     #[error("invalid_name")]
     Name,
     #[error("invalid_price")]
@@ -11,11 +11,7 @@ pub(crate) enum PricingError {
 }
 
 // Normaliza o nome e calcula o preço unitário. O desconto em centavos é arredondado para baixo.
-pub(crate) fn quote(
-    name: &str,
-    price_cents: i32,
-    quantity: i32,
-) -> Result<(&str, i32), PricingError> {
+pub fn quote(name: &str, price_cents: i32, quantity: i32) -> Result<(&str, i32), PricingError> {
     let name = name.trim();
     if name.is_empty() || name.contains('\0') {
         return Err(PricingError::Name);

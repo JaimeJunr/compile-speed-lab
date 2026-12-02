@@ -1,4 +1,3 @@
-mod pricing;
 mod store;
 
 use axum::{
@@ -11,7 +10,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use pricing::{PricingError, quote};
+use rust_items_pricing::{PricingError, quote};
 use store::{Item, create_item, delete_item, get_item, list_items};
 
 pub use store::{OpenError, open};

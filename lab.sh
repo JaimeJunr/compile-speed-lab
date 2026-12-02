@@ -145,7 +145,7 @@ cmd_service_edit() {
   local d=$1 lang=$2 action=$3 file expression suffix line original pattern replacement step=0
   case $lang in
     go) file="$d/internal/pricing/pricing.go"; expression='invalidPrice := priceCents'; suffix='' ;;
-    rust) file="$d/src/pricing.rs"; expression='let invalid_price = price_cents'; suffix=';' ;;
+    rust) file="$d/pricing/src/lib.rs"; expression='let invalid_price = price_cents'; suffix=';' ;;
     *) die "linguagem de serviço inválida: $lang" ;;
   esac
   line=$(grep -F '// EDIT-SERVICE' "$file") || die "marcador de serviço ausente em $file"
@@ -194,7 +194,7 @@ cmd_service_verify() (
   service_db_up
   (cd "$LAB/services/go-items" && go test -count=1 -v ./... && go build -o "$tmp/go-items" .)
   (cd "$LAB/services/rust-items" && export CARGO_TARGET_DIR="$PWD/target" &&
-    cargo +stable test --locked -- --nocapture && cargo +stable build --locked)
+    cargo +stable test --locked --workspace -- --nocapture && cargo +stable build --locked)
   "$LAB/services/contract_test.sh" "$tmp/go-items" "$LAB/services/rust-items/target/debug/rust-items"
 )
 
@@ -230,9 +230,9 @@ cmd_service_cycle() (
       export CARGO_TARGET_DIR="$d/target" CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=
       cargo +stable build --offline --locked -q
       case $scenario in
-        clean | noop) cargo +stable test --offline --locked --no-run -q ;;
-        incr) cargo +stable test --offline --locked --lib -q ;;
-        incr-test-all) cargo +stable test --offline --locked -q ;;
+        clean | noop) cargo +stable test --offline --locked --workspace --no-run -q ;;
+        incr) cargo +stable test --offline --locked -p rust-items-pricing -q ;;
+        incr-test-all) cargo +stable test --offline --locked --workspace -q ;;
         *) die "ciclo de serviço inválido: $scenario" ;;
       esac
       ;;
@@ -251,7 +251,7 @@ cmd_service_run() (
   # As edições e os caches ficam nas cópias, mesmo se uma medição falhar.
   mkdir "$tmp/go-items" "$tmp/rust-items"
   cp -a "$source_dir"/go-items/{go.mod,go.sum,main.go,internal} "$tmp/go-items/"
-  cp -a "$source_dir"/rust-items/{Cargo.toml,Cargo.lock,build.rs,migrations,src,tests} "$tmp/rust-items/"
+  cp -a "$source_dir"/rust-items/{Cargo.toml,Cargo.lock,build.rs,migrations,pricing,src,tests} "$tmp/rust-items/"
   (cd "$tmp/go-items" && GOFLAGS= GOWORK=off GOTOOLCHAIN=local go mod download)
   (cd "$tmp/rust-items" && cargo +stable fetch --locked)
   service_db_up

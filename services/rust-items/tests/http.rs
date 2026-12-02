@@ -1,9 +1,14 @@
-use std::{env, time::Duration};
+use std::env;
 
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    http::{Method, Request, header::CONTENT_TYPE},
+};
 use chrono::{DateTime, Utc};
-use reqwest::{Client, Method, Response, header::CONTENT_TYPE};
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tower::ServiceExt;
 
 #[tokio::test]
 async fn http() {
@@ -14,20 +19,8 @@ async fn http() {
     let pool = rust_items::open(&database_url)
         .await
         .expect("abrir Postgres");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("abrir porta");
-    let base_url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        axum::serve(listener, rust_items::router(pool))
-            .await
-            .unwrap();
-    });
     let mut client = TestClient {
-        client: Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap(),
-        base_url,
+        router: rust_items::router(pool),
         requests: 0,
     };
     assert_eq!(
@@ -76,7 +69,7 @@ async fn http() {
     let listed = client.json(Method::GET, "/items", None, 200).await;
     assert!(listed.as_array().unwrap().contains(&created));
     let deleted = client.request(Method::DELETE, &path, None, 204).await;
-    assert!(deleted.bytes().await.unwrap().is_empty());
+    assert!(deleted.is_empty());
     assert_eq!(
         client.json(Method::GET, &path, None, 404).await,
         json!({"error":"not_found"})
@@ -95,12 +88,10 @@ async fn http() {
     );
 
     println!("{} requisições HTTP verificadas", client.requests);
-    server.abort();
 }
 
 struct TestClient {
-    client: Client,
-    base_url: String,
+    router: Router,
     requests: usize,
 }
 
@@ -111,25 +102,31 @@ impl TestClient {
         path: &str,
         payload: Option<&str>,
         expected: u16,
-    ) -> Response {
-        let mut request = self
-            .client
-            .request(method.clone(), format!("{}{path}", self.base_url));
-        if let Some(payload) = payload {
-            request = request
+    ) -> Bytes {
+        let request = Request::builder().method(method.clone()).uri(path);
+        let request = match payload {
+            Some(payload) => request
                 .header(CONTENT_TYPE, "application/json")
-                .body(payload.to_owned());
+                .body(Body::from(payload.to_owned())),
+            None => request.body(Body::empty()),
         }
-        let response = request.send().await.expect("enviar requisição");
+        .expect("montar requisição");
+        let response = self.router.clone().oneshot(request).await.unwrap();
         let status = response.status();
-        if status != expected {
-            panic!(
-                "{method} {path}: HTTP {status}, esperado {expected}: {}",
-                response.text().await.unwrap()
-            );
-        }
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("ler corpo da resposta")
+            .to_bytes();
+        assert_eq!(
+            status.as_u16(),
+            expected,
+            "{method} {path}: {}",
+            String::from_utf8_lossy(&body)
+        );
         self.requests += 1;
-        response
+        body
     }
 
     async fn json(
@@ -139,10 +136,7 @@ impl TestClient {
         payload: Option<&str>,
         expected: u16,
     ) -> Value {
-        self.request(method, path, payload, expected)
-            .await
-            .json()
-            .await
-            .expect("resposta JSON")
+        let body = self.request(method, path, payload, expected).await;
+        serde_json::from_slice(&body).expect("resposta JSON")
     }
 }

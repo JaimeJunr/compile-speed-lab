@@ -1,3 +1,7 @@
+[workspace]
+members = ["pricing"]
+resolver = "3"
+
 [package]
 name = "rust-items"
 version = "0.1.0"
@@ -6,14 +10,16 @@ edition = "2024"
 [dependencies]
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
+rust-items-pricing = { path = "pricing" }
 serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "derive", "migrate", "macros"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 
 [dev-dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+http-body-util = "0.1"
 serde_json = "1"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.dev]
 debug = "line-tables-only"

@@ -13,7 +13,7 @@ for lang in go rust; do
   files=$(find "$d" -type f -printf '.' | wc -c)
   case $lang in
     go) file=internal/pricing/pricing.go ;;
-    rust) file=src/pricing.rs ;;
+    rust) file=pricing/src/lib.rs ;;
   esac
   cp -r "$d" "$d.antes"
   if ! "$LAB/lab.sh" _service-edit "$d" "$lang" apply; then
