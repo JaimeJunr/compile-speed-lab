@@ -5,14 +5,16 @@ LAB=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-mkdir -p "$tmp/go/internal/pricing" "$tmp/rust/src"
-printf 'if priceCents < 1 { // EDIT-SERVICE\n' > "$tmp/go/internal/pricing/pricing.go"
-printf '    if price_cents < 1 { // EDIT-SERVICE\n' > "$tmp/rust/src/pricing.rs"
-
 fail=0
 for lang in go rust; do
   d="$tmp/$lang"
-  printf 'arquivo vizinho\n' > "$d/neighbor.txt"
+  mkdir "$d"
+  (cd "$LAB/services/$lang-items" && tar --exclude='./target' -cf - .) | tar -xf - -C "$d"
+  files=$(find "$d" -type f -printf '.' | wc -c)
+  case $lang in
+    go) file=internal/pricing/pricing.go ;;
+    rust) file=src/pricing.rs ;;
+  esac
   cp -r "$d" "$d.antes"
   if ! "$LAB/lab.sh" _service-edit "$d" "$lang" apply; then
     echo "FALHOU $lang: a edição não pôde ser aplicada"
@@ -25,6 +27,9 @@ for lang in go rust; do
     fail=1
     continue
   fi
+  grep -E 'price(Cents|_cents) <= 0;? // EDIT-SERVICE$' "$d/$file" >/dev/null
+  lines=$(diff "$d.antes/$file" "$d/$file" | grep -cE '^[<>]' || true)
+  [ "$lines" -eq 2 ] || { echo "FALHOU $lang: esperado substituir uma linha em $file"; exit 1; }
   cp -r "$d" "$d.editado"
   "$LAB/lab.sh" _service-edit "$d" "$lang" apply
   diff -rq "$d.editado" "$d"
@@ -36,6 +41,6 @@ for lang in go rust; do
   diff -rq "$d.antes" "$d"
   "$LAB/lab.sh" _service-edit "$d" "$lang" revert
   diff -rq "$d.antes" "$d"
-  echo "ok $lang: 1 de 2 arquivos alterado, alternância e reversão verificadas"
+  echo "ok $lang: 1 de $files arquivos alterado em uma linha, alternância e reversão verificadas"
 done
 exit "$fail"

@@ -47,6 +47,31 @@ Jai ficou de fora: o compilador não é distribuído publicamente.
 
 Rode numa máquina parada: outras cargas mudam os números. `RUNS_CLEAN` e `RUNS_INCR` ajustam quantas vezes cada cenário roda.
 
+## Cenário de serviço real (Go x Rust)
+
+Os dois serviços usam o mesmo contrato REST com PostgreSQL 18. `POST /items` cadastra um item, `GET /items` lista por ID, `GET /items/{id}` consulta e `DELETE /items/{id}` exclui. `GET /health` verifica a conexão com o banco. Cada item tem `id`, `name`, `price_cents` e `created_at` (UTC). O cadastro valida nome e preço e aceita `quantity` opcional, com padrão 1. O desconto unitário é de 5% a partir de 5 unidades e de 10% a partir de 10 unidades, arredondado para baixo em centavos.
+
+As pilhas seguem as escolhas da skill `language-choice` para serviços HTTP pequenos. Go usa o roteamento da biblioteca padrão (`net/http`, padrões do ServeMux introduzidos no Go 1.22), `pgx/v5` para consultas e `goose` para migrações SQL incorporadas ao binário. Rust usa `axum` e `tokio` para HTTP assíncrono, `sqlx` para consultas e migrações incorporadas com `sqlx::migrate!`, `serde` para JSON e `thiserror` para erros tipados. O perfil `dev` do Rust gera tabelas de linhas para o serviço e desativa o debuginfo das dependências.
+
+```bash
+./lab.sh service-verify
+./lab.sh service-run
+./lab.sh report AAAA-MM-DD-host-service
+```
+
+Pré-requisitos: Go 1.25.7 ou superior conforme o `go.mod`, Rust estável via `rustup`, Docker com Compose, `curl` e `jq`. Para medir, use o `hyperfine` 2 com acesso aos contadores de desempenho do Linux. Os dois comandos criam um PostgreSQL descartável numa porta local escolhida pelo Docker e removem o contêiner e seu volume ao sair.
+
+`service-verify` roda as suítes e inicia os dois binários em sequência. O teste de contrato valida os status HTTP e compara o JSON, incluindo a persistência do ID e da data de criação em cada serviço. Na comparação entre serviços, só os IDs e datas gerados pelo banco são normalizados. Para rodar as suítes separadamente, use `go test -count=1 -v ./...` e `cargo +stable test --locked -- --nocapture` nos respectivos diretórios. Com `DATABASE_URL` ausente, as suítes informam que pularam a integração. Para rodar só o contrato, passe os caminhos dos dois binários a `./services/contract_test.sh` e aponte `DATABASE_URL` para um banco de teste sem itens.
+
+- `clean` compila o serviço e os binários de teste do zero. Os módulos Go e as crates Rust são baixados antes com `go mod download` e `cargo fetch`, fora da medição. A biblioteca padrão já está compilada.
+- `noop` repete o build e a compilação dos testes com os caches quentes e sem editar o código.
+- `incr` alterna uma condição equivalente no corpo da regra de preço, em um único arquivo por linguagem, recompila o serviço e roda os testes unitários.
+- `incr-test-all` faz a mesma edição e roda também a integração HTTP com o Postgres.
+
+O Hyperfine registra tempo de relógio, instruções de CPU e pico de RAM em `results/<data>-<host>-service`. A subida do Postgres, os downloads e a edição ficam fora da janela medida. Os caches e edições ficam em cópias descartáveis em `work/`. Use `RUNS_CLEAN` e `RUNS_INCR` para ajustar as repetições.
+
+As consultas Go foram escritas à mão no estilo do sqlc e dispensam o binário do sqlc. As consultas Rust usam `sqlx::query_as` e `sqlx::query` em tempo de execução. O build dispensa o banco e a integração valida as consultas contra o esquema real. O ciclo completo inclui a espera pelas respostas do Postgres, que roda em outro processo. O contador de instruções do build e dos testes exclui o processo do banco.
+
 ## Primeira rodada (2026-11-20)
 
 10 mil funções (`50x200`), notebook com 16 threads limitado a 4 núcleos pela fila de build, **com outras cargas rodando**: o tempo de relógio tem ruído alto (a variante `rust-llvm` foi de 2,6 s a 11,7 s no mesmo cenário). As instruções de CPU são o número mais estável. Dados brutos em [`results/2026-11-20-jaime-setup-50x200`](results/2026-11-20-jaime-setup-50x200).
@@ -198,6 +223,7 @@ Deixar o ciclo de compilação dos projetos Rust o mais perto possível de Go, P
 
 ### Próximos passos
 
+- Rodar `./lab.sh service-run` na note2 ociosa, via `frota rodar` ou SSH, e comparar Go e Rust nos quatro ciclos.
 - Aplicar o debuginfo reduzido nos projetos que o doctor aponta. O Sussurro já tem ([JaimeJunr/Sussurro#17](https://github.com/JaimeJunr/Sussurro/pull/17), mergeado em 2026-11-21); Switchyard, jira-hours, wasm-server-rust, homestead-kitchen e os projetos da empresa ainda não começaram.
 - Refazer a primeira rodada com a edição em um arquivo só, numa máquina parada.
 - Perfil (`-Zself-profile`) do rebuild incremental, para ver onde vão os 0,52 s de uma linha mudada no cenário sintético e os 0,8 a 2,5 s nos projetos reais, onde nem o front-end paralelo nem o Cranelift ajudam.
