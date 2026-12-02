@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Verifica o mesmo contrato HTTP nos dois binários em um banco de teste vazio.
+# Verifica o mesmo contrato HTTP nos dois binários com bancos de teste vazios.
 set -euo pipefail
-: "${DATABASE_URL:?defina DATABASE_URL para um Postgres de teste vazio}"
+go_database_url=${GO_DATABASE_URL:-${DATABASE_URL:-}}
+rust_database_url=${RUST_DATABASE_URL:-${DATABASE_URL:-}}
+: "${go_database_url:?defina GO_DATABASE_URL ou DATABASE_URL para um banco de teste vazio}"
+: "${rust_database_url:?defina RUST_DATABASE_URL ou DATABASE_URL para um banco de teste vazio}"
 go_bin=${1:?caminho do binário Go}
 rust_bin=${2:?caminho do binário Rust}
 
@@ -20,9 +23,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 start_server() {
-  local bin=$1 attempt addr=
+  local bin=$1 database_url=$2 attempt addr=
   : > "$tmp/addr"
-  LISTEN_ADDR=127.0.0.1:0 "$bin" > "$tmp/addr" 2> "$tmp/log" &
+  DATABASE_URL="$database_url" LISTEN_ADDR=127.0.0.1:0 "$bin" > "$tmp/addr" 2> "$tmp/log" &
   pid=$!
   for ((attempt = 0; attempt < 100; attempt++)); do
     if read -r addr < "$tmp/addr" && [[ $addr =~ ^127\.0\.0\.1:[0-9]+$ ]]; then
@@ -51,6 +54,8 @@ request() {
   fi
   if [ "$status" = 204 ]; then
     [ ! -s "$tmp/body" ] || { echo "contrato $lang: resposta 204 com corpo" >&2; return 1; }
+    body=
+  elif [ "$status" = 405 ]; then
     body=
   else
     body=$(jq -Sce -s 'if length == 1 then .[0] else error("esperado um valor JSON") end' "$tmp/body")
@@ -102,9 +107,11 @@ normalized() {
 run_contract() {
   local lang=$1 bin=$2 output="$tmp/$1.jsonl" url count=0 body
   local first second first_path second_path first_normalized second_normalized
-  start_server "$bin"
+  start_server "$bin" "$3"
   expect GET /health 200 '{"status":"ok"}'
   expect GET /items 200 '[]'
+  request PUT /items 405
+  record ''
   expect_error invalid_json POST /items 400 '{'
   expect_error invalid_json POST /items 400 '{"name":"Caneta"}'
   expect_error invalid_name POST /items 400 '{"name":" ","price_cents":101}'
@@ -145,7 +152,7 @@ run_contract() {
   echo "ok $lang: $count requisições HTTP verificadas"
 }
 
-run_contract go "$go_bin"
-run_contract rust "$rust_bin"
+run_contract go "$go_bin" "$go_database_url"
+run_contract rust "$rust_bin" "$rust_database_url"
 diff -u "$tmp/go.jsonl" "$tmp/rust.jsonl"
-echo "ok contrato: $(wc -l < "$tmp/go.jsonl") pares de respostas idênticas"
+echo "ok contrato: $(wc -l < "$tmp/go.jsonl") pares de respostas equivalentes (405 comparado pelo status)"

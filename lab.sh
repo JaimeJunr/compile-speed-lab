@@ -141,31 +141,49 @@ cmd_run() {
   echo "resultados em ${out#"$LAB"/}"
 }
 
+invalid_service_language() { die "linguagem de serviço inválida: recebido '$1', esperado go ou rust"; }
+
+service_edit_line() {
+  local file=$1 line count
+  if ! line=$(grep -F '// EDIT-SERVICE' "$file"); then
+    die "marcador de serviço inválido em $file: recebido 0, esperado 1 marcador // EDIT-SERVICE"
+  fi
+  if [[ $line == *$'\n'* ]]; then
+    count=$(printf '%s\n' "$line" | wc -l)
+    die "marcador de serviço inválido em $file: recebido $count, esperado 1 marcador // EDIT-SERVICE"
+  fi
+  printf '%s\n' "${line#"${line%%[![:blank:]]*}"}"
+}
+
+service_edit_step() {
+  local file=$1 line=$2 expression=$3 suffix=$4
+  local pattern="^$expression <= ([1-9][0-9]*) - ([1-9][0-9]*)$suffix // EDIT-SERVICE\$"
+  if [[ $line == "$expression < 1$suffix // EDIT-SERVICE" ]]; then
+    echo 0
+  elif [[ $line =~ $pattern && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]]; then
+    echo "${BASH_REMATCH[1]}"
+  else
+    die "edição de serviço desconhecida em $file: recebido '$line', esperado '$expression < 1$suffix // EDIT-SERVICE' ou '$expression <= N - N$suffix // EDIT-SERVICE' com N inteiro positivo"
+  fi
+}
+
 cmd_service_edit() {
-  local d=$1 lang=$2 action=$3 file expression suffix line original pattern replacement step=0
+  local d=$1 lang=$2 action=$3 file expression suffix line replacement step
   case $lang in
     go) file="$d/internal/pricing/pricing.go"; expression='invalidPrice := priceCents'; suffix='' ;;
     rust) file="$d/pricing/src/lib.rs"; expression='let invalid_price = price_cents'; suffix=';' ;;
-    *) die "linguagem de serviço inválida: $lang" ;;
+    *) invalid_service_language "$lang" ;;
   esac
-  line=$(grep -F '// EDIT-SERVICE' "$file") || die "marcador de serviço ausente em $file"
-  [[ $line != *$'\n'* ]] || die "mais de um marcador de serviço em $file"
-  line=${line#"${line%%[![:blank:]]*}"}
-  original="$expression < 1$suffix // EDIT-SERVICE"
-  pattern="^$expression <= ([1-9][0-9]*) - ([1-9][0-9]*)$suffix // EDIT-SERVICE\$"
-  if [ "$line" != "$original" ]; then
-    [[ $line =~ $pattern && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] ||
-      die "edição de serviço desconhecida em $file"
-    step=${BASH_REMATCH[1]}
-  fi
+  line=$(service_edit_line "$file")
+  step=$(service_edit_step "$file" "$line" "$expression" "$suffix")
   case $action in
     apply) ((step == 0)) || return 0; step=1 ;;
     revert) ((step != 0)) || return 0; step=0 ;;
     next) step=$((step + 1)) ;;
-    *) die "ação de edição inválida: $action" ;;
+    *) die "ação de edição inválida: recebido '$action', esperado apply, revert ou next" ;;
   esac
   # Cada texto deve ser novo para evitar acertos no cache de compilação do Go.
-  replacement=$original
+  replacement="$expression < 1$suffix // EDIT-SERVICE"
   if ((step > 0)); then replacement="$expression <= $step - $step$suffix // EDIT-SERVICE"; fi
   sed -i "s|$line\$|$replacement|" "$file"
 }
@@ -176,8 +194,12 @@ service_db_up() {
   "${compose[@]}" up -d --wait --wait-timeout 60
   local address
   address=$("${compose[@]}" port postgres 5432)
-  [[ $address =~ ^127\.0\.0\.1:[0-9]+$ ]] || die "endereço do Postgres inesperado: $address"
-  export DATABASE_URL="postgres://items:items@$address/items?sslmode=disable"
+  [[ $address =~ ^127\.0\.0\.1:[0-9]+$ ]] ||
+    die "endereço do Postgres inválido: recebido '$address', esperado 127.0.0.1:<porta>"
+  "${compose[@]}" exec -T postgres createdb -U items items_go
+  "${compose[@]}" exec -T postgres createdb -U items items_rust
+  export GO_DATABASE_URL="postgres://items:items@$address/items_go?sslmode=disable"
+  export RUST_DATABASE_URL="postgres://items:items@$address/items_rust?sslmode=disable"
 }
 
 service_cleanup() {
@@ -192,8 +214,9 @@ cmd_service_verify() (
   trap 'exit 130' INT
   trap 'exit 143' TERM
   service_db_up
-  (cd "$LAB/services/go-items" && go test -count=1 -v ./... && go build -o "$tmp/go-items" .)
-  (cd "$LAB/services/rust-items" && export CARGO_TARGET_DIR="$PWD/target" &&
+  (cd "$LAB/services/go-items" && export DATABASE_URL="$GO_DATABASE_URL" &&
+    go test -count=1 -v ./... && go build -o "$tmp/go-items" .)
+  (cd "$LAB/services/rust-items" && export DATABASE_URL="$RUST_DATABASE_URL" CARGO_TARGET_DIR="$PWD/target" &&
     cargo +stable test --locked --workspace -- --nocapture && cargo +stable build --locked)
   "$LAB/services/contract_test.sh" "$tmp/go-items" "$LAB/services/rust-items/target/debug/rust-items"
 )
@@ -208,82 +231,105 @@ cmd_service_clean() (
       rm -rf "$d/test-bin"
       ;;
     rust) rust_clean "$d" ;;
-    *) die "linguagem de serviço inválida: $lang" ;;
+    *) invalid_service_language "$lang" ;;
   esac
 )
+
+service_cycle_go() {
+  local d=$1 scenario=$2
+  export DATABASE_URL="${GO_DATABASE_URL:-${DATABASE_URL:-}}"
+  export GOCACHE="$d/gocache" GOFLAGS= GOWORK=off GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+  go_build "$d"
+  case $scenario in
+    clean | noop) go test -c -o "$d/test-bin/" ./... ;;
+    incr) go test -count=1 ./internal/pricing ;;
+    incr-test-all) go test -count=1 ./... ;;
+  esac
+}
+
+service_cycle_rust() {
+  local d=$1 scenario=$2
+  export DATABASE_URL="${RUST_DATABASE_URL:-${DATABASE_URL:-}}"
+  export CARGO_TARGET_DIR="$d/target" CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=
+  cargo +stable build --offline --locked -q
+  case $scenario in
+    clean | noop) cargo +stable test --offline --locked --workspace --no-run -q ;;
+    incr) cargo +stable test --offline --locked -p rust-items-pricing -q ;;
+    incr-test-all) cargo +stable test --offline --locked --workspace -q ;;
+  esac
+}
 
 cmd_service_cycle() (
   local d=$1 lang=$2 scenario=$3
+  case $scenario in
+    clean | noop | incr | incr-test-all) ;;
+    *) die "ciclo de serviço inválido: recebido '$scenario', esperado clean, noop, incr ou incr-test-all" ;;
+  esac
   cd "$d"
   case $lang in
-    go)
-      export GOCACHE="$d/gocache" GOFLAGS= GOWORK=off GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
-      go_build "$d"
-      case $scenario in
-        clean | noop) go test -c -o "$d/test-bin/" ./... ;;
-        incr) go test -count=1 ./internal/pricing ;;
-        incr-test-all) go test -count=1 ./... ;;
-        *) die "ciclo de serviço inválido: $scenario" ;;
-      esac
-      ;;
-    rust)
-      export CARGO_TARGET_DIR="$d/target" CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=
-      cargo +stable build --offline --locked -q
-      case $scenario in
-        clean | noop) cargo +stable test --offline --locked --workspace --no-run -q ;;
-        incr) cargo +stable test --offline --locked -p rust-items-pricing -q ;;
-        incr-test-all) cargo +stable test --offline --locked --workspace -q ;;
-        *) die "ciclo de serviço inválido: $scenario" ;;
-      esac
-      ;;
-    *) die "linguagem de serviço inválida: $lang" ;;
+    go) service_cycle_go "$d" "$scenario" ;;
+    rust) service_cycle_rust "$d" "$scenario" ;;
+    *) invalid_service_language "$lang" ;;
   esac
 )
 
+service_copy_and_fetch() {
+  local tmp=$1 source_dir="$LAB/services"
+  # As edições e os caches ficam nas cópias, mesmo se uma medição falhar.
+  mkdir "$tmp/go-items" "$tmp/rust-items"
+  cp -a "$source_dir"/go-items/{go.mod,go.sum,main.go,internal} "$tmp/go-items/"
+  cp -a "$source_dir"/rust-items/{Cargo.toml,Cargo.lock,build.rs,migrations,src,tests} "$tmp/rust-items/"
+  mkdir "$tmp/rust-items/pricing"
+  cp -a "$source_dir"/rust-items/pricing/{Cargo.toml,src} "$tmp/rust-items/pricing/"
+  (cd "$tmp/go-items" && GOFLAGS= GOWORK=off GOTOOLCHAIN=local go mod download)
+  (cd "$tmp/rust-items" && cargo +stable fetch --locked)
+}
+
+service_measure_cycle() {
+  local d=$1 lang=$2 scenario=$3 output=$4 self="$LAB/lab.sh"
+  local runs=${RUNS_INCR:-10} prepare command setup=(--warmup 1)
+  case $scenario in
+    clean)
+      runs=${RUNS_CLEAN:-5}
+      printf -v prepare '%q ' "$self" _service-clean "$d" "$lang"
+      setup=(--prepare "$prepare")
+      ;;
+    incr | incr-test-all)
+      printf -v prepare '%q ' "$self" _service-edit "$d" "$lang" next
+      setup+=(--prepare "$prepare")
+      ;;
+  esac
+  printf -v command '%q ' "$self" _service-cycle "$d" "$lang" "$scenario"
+  hyperfine -N --style basic --metrics time_wall_clock,instructions,memory_peak_resident \
+    --runs "$runs" "${setup[@]}" --export-json "$output" "$command"
+}
+
+service_measure() {
+  local tmp=$1 out=$2 lang variant scenario
+  machine_metadata > "$out/machine.txt"
+  : > "$out/versions.txt"
+  for lang in go rust; do
+    variant=$lang
+    if [ "$lang" = rust ]; then variant=rust-llvm; fi
+    echo "== $variant: $(version_of "$variant")" | tee -a "$out/versions.txt"
+    for scenario in clean noop incr incr-test-all; do
+      service_measure_cycle "$tmp/$lang-items" "$lang" "$scenario" "$out/$variant-$scenario.json"
+    done
+  done
+}
+
 cmd_service_run() (
-  local tmp compose=() out lang variant d scenario runs prepare command
-  local self="$LAB/lab.sh" source_dir="$LAB/services"
+  local tmp compose=() out
   mkdir -p "$LAB/work"
   tmp=$(mktemp -d "$LAB/work/service.XXXXXX")
   trap service_cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  # As edições e os caches ficam nas cópias, mesmo se uma medição falhar.
-  mkdir "$tmp/go-items" "$tmp/rust-items"
-  cp -a "$source_dir"/go-items/{go.mod,go.sum,main.go,internal} "$tmp/go-items/"
-  cp -a "$source_dir"/rust-items/{Cargo.toml,Cargo.lock,build.rs,migrations,pricing,src,tests} "$tmp/rust-items/"
-  (cd "$tmp/go-items" && GOFLAGS= GOWORK=off GOTOOLCHAIN=local go mod download)
-  (cd "$tmp/rust-items" && cargo +stable fetch --locked)
+  service_copy_and_fetch "$tmp"
   service_db_up
-
   out="$LAB/results/$(date +%Y-%m-%d)-$(hostname -s)-service"
   mkdir -p "$out"
-  machine_metadata > "$out/machine.txt"
-  : > "$out/versions.txt"
-  for lang in go rust; do
-    d="$tmp/$lang-items"
-    variant=$lang
-    if [ "$lang" = rust ]; then variant=rust-llvm; fi
-    echo "== $variant: $(version_of "$variant")" | tee -a "$out/versions.txt"
-    for scenario in clean noop incr incr-test-all; do
-      local setup=(--warmup 1)
-      runs=${RUNS_INCR:-10}
-      case $scenario in
-        clean)
-          runs=${RUNS_CLEAN:-5}
-          printf -v prepare '%q ' "$self" _service-clean "$d" "$lang"
-          setup=(--prepare "$prepare")
-          ;;
-        incr | incr-test-all)
-          printf -v prepare '%q ' "$self" _service-edit "$d" "$lang" next
-          setup+=(--prepare "$prepare")
-          ;;
-      esac
-      printf -v command '%q ' "$self" _service-cycle "$d" "$lang" "$scenario"
-      hyperfine -N --style basic --metrics time_wall_clock,instructions,memory_peak_resident \
-        --runs "$runs" "${setup[@]}" --export-json "$out/$variant-$scenario.json" "$command"
-    done
-  done
+  service_measure "$tmp" "$out"
   echo "resultados em ${out#"$LAB"/}"
 )
 
