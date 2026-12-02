@@ -65,7 +65,7 @@ Pré-requisitos: Go 1.25.7 ou superior conforme o `go.mod`, Rust estável via `r
 
 - `clean` compila o serviço e os binários de teste do zero. Os módulos Go e as crates Rust são baixados antes com `go mod download` e `cargo fetch`, fora da medição. A biblioteca padrão já está compilada.
 - `noop` repete o build e a compilação dos testes com os caches quentes e sem editar o código.
-- `incr` alterna uma condição equivalente no corpo da regra de preço, em um único arquivo por linguagem, recompila o serviço e roda os testes unitários.
+- `incr` troca uma condição do corpo da regra de preço por uma expressão equivalente, recompila o serviço e roda os testes unitários. Cada rodada muda uma linha em um único arquivo por linguagem e usa um texto inédito para forçar a recompilação no Go.
 - `incr-test-all` faz a mesma edição e roda também a integração HTTP com o Postgres.
 
 O Hyperfine registra tempo de relógio, instruções de CPU e pico de RAM em `results/<data>-<host>-service`. A subida do Postgres, os downloads e a edição ficam fora da janela medida. Os caches e edições ficam em cópias descartáveis em `work/`. Use `RUNS_CLEAN` e `RUNS_INCR` para ajustar as repetições.

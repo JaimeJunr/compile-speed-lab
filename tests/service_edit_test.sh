@@ -27,20 +27,26 @@ for lang in go rust; do
     fail=1
     continue
   fi
-  grep -E 'price(Cents|_cents) <= 0;? // EDIT-SERVICE$' "$d/$file" >/dev/null
-  lines=$(diff "$d.antes/$file" "$d/$file" | grep -cE '^[<>]' || true)
-  [ "$lines" -eq 2 ] || { echo "FALHOU $lang: esperado substituir uma linha em $file"; exit 1; }
   cp -r "$d" "$d.editado"
   "$LAB/lab.sh" _service-edit "$d" "$lang" apply
   diff -rq "$d.editado" "$d"
-  "$LAB/lab.sh" _service-edit "$d" "$lang" toggle
-  diff -rq "$d.antes" "$d"
-  "$LAB/lab.sh" _service-edit "$d" "$lang" toggle
-  diff -rq "$d.editado" "$d"
+  for step in 1 2 3; do
+    if [ "$step" -gt 1 ]; then "$LAB/lab.sh" _service-edit "$d" "$lang" next; fi
+    if ! grep -Eq "price(Cents|_cents) <= $step - $step;? // EDIT-SERVICE\$" "$d/$file"; then
+      echo "FALHOU $lang, edição $step: expressão inédita ausente em $file"
+      exit 1
+    fi
+    changed=$(diff -rq "$d.antes" "$d" | wc -l || true)
+    lines=$(diff "$d.antes/$file" "$d/$file" | grep -cE '^[<>]' || true)
+    if [ "$changed" -ne 1 ] || [ "$lines" -ne 2 ]; then
+      echo "FALHOU $lang, edição $step: esperado substituir uma linha em $file"
+      exit 1
+    fi
+  done
   "$LAB/lab.sh" _service-edit "$d" "$lang" revert
   diff -rq "$d.antes" "$d"
   "$LAB/lab.sh" _service-edit "$d" "$lang" revert
   diff -rq "$d.antes" "$d"
-  echo "ok $lang: 1 de $files arquivos alterado em uma linha, alternância e reversão verificadas"
+  echo "ok $lang: 3 edições distintas de uma linha em 1 de $files arquivos, aplicação e reversão idempotentes"
 done
 exit "$fail"

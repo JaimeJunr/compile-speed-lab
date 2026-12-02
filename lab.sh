@@ -142,29 +142,32 @@ cmd_run() {
 }
 
 cmd_service_edit() {
-  local d=$1 lang=$2 action=$3 file expression suffix line before after original replacement
+  local d=$1 lang=$2 action=$3 file expression suffix line original pattern replacement step=0
   case $lang in
     go) file="$d/internal/pricing/pricing.go"; expression='invalidPrice := priceCents'; suffix='' ;;
     rust) file="$d/src/pricing.rs"; expression='let invalid_price = price_cents'; suffix=';' ;;
     *) die "linguagem de serviço inválida: $lang" ;;
   esac
   line=$(grep -F '// EDIT-SERVICE' "$file") || die "marcador de serviço ausente em $file"
-  before="$expression < 1$suffix // EDIT-SERVICE"
-  after="$expression <= 0$suffix // EDIT-SERVICE"
-  case $line in
-    *$'\n'*) die "mais de um marcador de serviço em $file" ;;
-    *"$before") original=$before; replacement=$after ;;
-    *"$after") original=$after; replacement=$before ;;
-    *) die "edição de serviço desconhecida em $file" ;;
-  esac
+  [[ $line != *$'\n'* ]] || die "mais de um marcador de serviço em $file"
+  line=${line#"${line%%[![:blank:]]*}"}
+  original="$expression < 1$suffix // EDIT-SERVICE"
+  pattern="^$expression <= ([1-9][0-9]*) - ([1-9][0-9]*)$suffix // EDIT-SERVICE\$"
+  if [ "$line" != "$original" ]; then
+    [[ $line =~ $pattern && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] ||
+      die "edição de serviço desconhecida em $file"
+    step=${BASH_REMATCH[1]}
+  fi
   case $action in
-    apply) [[ $line == *"$after" ]] && return 0 ;;
-    revert) [[ $line == *"$before" ]] && return 0 ;;
-    toggle) ;;
+    apply) ((step == 0)) || return 0; step=1 ;;
+    revert) ((step != 0)) || return 0; step=0 ;;
+    next) step=$((step + 1)) ;;
     *) die "ação de edição inválida: $action" ;;
   esac
-  [[ ${line%"$original"} != *[![:blank:]]* ]] || die "marcador fora da regra de serviço em $file"
-  sed -i "s|$original\$|$replacement|" "$file"
+  # Cada texto deve ser novo para evitar acertos no cache de compilação do Go.
+  replacement=$original
+  if ((step > 0)); then replacement="$expression <= $step - $step$suffix // EDIT-SERVICE"; fi
+  sed -i "s|$line\$|$replacement|" "$file"
 }
 
 # Uma instância descartável por execução, com porta local escolhida pelo Docker.
@@ -272,7 +275,7 @@ cmd_service_run() (
           setup=(--prepare "$prepare")
           ;;
         incr | incr-test-all)
-          printf -v prepare '%q ' "$self" _service-edit "$d" "$lang" toggle
+          printf -v prepare '%q ' "$self" _service-edit "$d" "$lang" next
           setup+=(--prepare "$prepare")
           ;;
       esac
