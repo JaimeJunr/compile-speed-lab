@@ -300,8 +300,8 @@ service_measure_cycle() {
       ;;
   esac
   printf -v command '%q ' "$self" _service-cycle "$d" "$lang" "$scenario"
-  hyperfine -N --style basic --metrics time_wall_clock,instructions,memory_peak_resident \
-    --runs "$runs" "${setup[@]}" --export-json "$output" "$command"
+  # Sem --metrics: o hyperfine recusa a métrica que o kernel bloqueia e, sem lista, grava as disponíveis.
+  hyperfine -N --style basic --runs "$runs" "${setup[@]}" --export-json "$output" "$command"
 }
 
 service_measure() {
@@ -334,15 +334,23 @@ cmd_service_run() (
 )
 
 # Mediana de um campo das medições do hyperfine 2 (o JSON dele não traz mais a mediana pronta).
+# "-" quando a máquina não expõe a métrica, como os contadores de CPU bloqueados pelo kernel.
 median_of() {
-  jq -r --arg k "$2" '[.results[0].measurements[][$k].value] | sort
+  jq -r --arg k "$2" '[.results[0].measurements[][$k].value | values] | sort
     | if length == 0 then "-" else .[(length / 2 | floor)] end' "$1"
+}
+
+print_median_cell() {
+  local file=$1 key=$2 divisor=$3 digits=$4 value
+  value=$(median_of "$file" "$key")
+  if [ "$value" = - ]; then printf ' | -'; return; fi
+  LC_NUMERIC=C printf " | %.${digits}f" "$(echo "$value / $divisor" | bc -l)"
 }
 
 # Instruções de CPU variam bem menos que o tempo de relógio numa máquina com outras cargas:
 # METRIC=instructions troca as colunas de cenário de segundos para bilhões de instruções.
 cmd_report() {
-  local dir=${1:?pasta de resultado} v s f scenarios=(clean noop incr) extra_col="" incr_col="mudou 1 linha"
+  local dir=${1:?pasta de resultado} v s scenarios=(clean noop incr) extra_col="" incr_col="mudou 1 linha"
   local key=time_wall_clock unit=s div=1
   if [ "${METRIC:-time}" = instructions ]; then key=instructions unit=bi div=1000000000; fi
   [ -d "$dir" ] || dir="$LAB/results/$dir"
@@ -363,14 +371,10 @@ cmd_report() {
       jq -e . "$dir/$v-$s.json" >/dev/null 2>&1 || continue 2
     done
     printf '| %s' "$v"
-    for s in "${scenarios[@]}"; do
-      f=$(median_of "$dir/$v-$s.json" "$key")
-      LC_NUMERIC=C printf ' | %.2f' "$(echo "$f / $div" | bc -l)"
-    done
-    f=$(median_of "$dir/$v-clean.json" memory_peak_resident)
-    LC_NUMERIC=C printf ' | %.0f' "$(echo "$f / 1048576" | bc -l)"
-    f=$(median_of "$dir/$v-clean.json" instructions)
-    LC_NUMERIC=C printf ' | %.1f |\n' "$(echo "$f / 1000000000" | bc -l)"
+    for s in "${scenarios[@]}"; do print_median_cell "$dir/$v-$s.json" "$key" "$div" 2; done
+    print_median_cell "$dir/$v-clean.json" memory_peak_resident 1048576 0
+    print_median_cell "$dir/$v-clean.json" instructions 1000000000 1
+    printf ' |\n'
   done
 }
 

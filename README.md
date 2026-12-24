@@ -59,7 +59,7 @@ As pilhas seguem as escolhas da skill `escolha-de-linguagem` para serviços HTTP
 ./lab.sh report AAAA-MM-DD-host-service
 ```
 
-Pré-requisitos: Go 1.25.7 ou superior conforme o `go.mod`, Rust estável via `rustup`, Docker com Compose, `curl` e `jq`. Para medir, use o `hyperfine` 2 com acesso aos contadores de desempenho do Linux. Os dois comandos criam um PostgreSQL descartável numa porta local escolhida pelo Docker e removem o contêiner e seu volume ao sair. Cada serviço aplica suas migrações no próprio banco, `items_go` ou `items_rust`, dentro do mesmo contêiner.
+Pré-requisitos: Go 1.25.7 ou superior conforme o `go.mod`, Rust estável via `rustup`, Docker com Compose, `curl` e `jq`. Para medir, use o `hyperfine` 2. Os dois comandos criam um PostgreSQL descartável numa porta local escolhida pelo Docker e removem o contêiner e seu volume ao sair. Cada serviço aplica suas migrações no próprio banco, `items_go` ou `items_rust`, dentro do mesmo contêiner.
 
 `service-verify` roda as suítes e inicia os dois binários em sequência. Cada suíte faz 14 requisições em processo, sem abrir porta: Go chama o `ServeMux` com `httptest.NewRecorder`, e Rust chama o `Router` do Axum com `tower::ServiceExt::oneshot` e lê os corpos com `http-body-util`. Para rodar as suítes separadamente, use `go test -count=1 -v ./...` e `cargo +stable test --locked --workspace -- --nocapture` nos respectivos diretórios, com `DATABASE_URL` apontando para o banco de cada serviço. Com a variável ausente, as suítes informam que pularam a integração.
 
@@ -70,7 +70,7 @@ O teste de contrato valida os status HTTP e compara o JSON, incluindo a persist�
 - `incr` troca uma condição do corpo da regra de preço por uma expressão equivalente, recompila o serviço e roda apenas os testes do pacote ou da crate de preço (`go test -count=1 ./internal/pricing` e `cargo +stable test -p rust-items-pricing`). Cada rodada muda uma linha em um único arquivo por linguagem e usa um texto inédito para forçar a recompilação no Go.
 - `incr-test-all` faz a mesma edição e roda também a integração HTTP com o Postgres.
 
-O Hyperfine registra tempo de relógio, instruções de CPU e pico de RAM em `results/<data>-<host>-service`. A subida do Postgres, os downloads e a edição ficam fora da janela medida. Os caches e edições ficam em cópias descartáveis em `work/`. Use `RUNS_CLEAN` e `RUNS_INCR` para ajustar as repetições.
+O Hyperfine registra tempo de relógio e pico de RAM em `results/<data>-<host>-service`. As instruções de CPU entram quando o kernel libera os contadores ao usuário (`kernel.perf_event_paranoid` até 2); sem eles, o relatório mostra `-` nessas colunas. A subida do Postgres, os downloads e a edição ficam fora da janela medida. Os caches e edições ficam em cópias descartáveis em `work/`. Use `RUNS_CLEAN` e `RUNS_INCR` para ajustar as repetições.
 
 As consultas Go foram escritas à mão no estilo do sqlc e dispensam o binário do sqlc. As consultas Rust usam `sqlx::query_as` e `sqlx::query` em tempo de execução. O build dispensa o banco e a integração valida as consultas contra o esquema real. O ciclo completo inclui a espera pelas respostas do Postgres, que roda em outro processo. O contador de instruções do build e dos testes exclui o processo do banco.
 
