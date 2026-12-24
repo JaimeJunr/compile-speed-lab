@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
@@ -26,32 +24,20 @@ func TestHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	server := httptest.NewServer(Handler(pool))
-	defer server.Close()
-	client := server.Client()
-	client.Timeout = 5 * time.Second
+	router := Handler(pool)
 
 	requests := 0
 	request := func(method, path, payload string, wantStatus int) []byte {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, method, server.URL+path, strings.NewReader(payload))
-		if err != nil {
-			t.Fatal(err)
-		}
+		req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(payload))
 		if payload != "" {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if resp.StatusCode != wantStatus {
-			t.Fatalf("%s %s: HTTP %d, esperado %d: %s", method, path, resp.StatusCode, wantStatus, body)
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		body := resp.Body.Bytes()
+		if resp.Code != wantStatus {
+			t.Fatalf("%s %s: HTTP %d, esperado %d: %s", method, path, resp.Code, wantStatus, body)
 		}
 		requests++
 		return body
