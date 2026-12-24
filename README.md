@@ -74,6 +74,24 @@ O Hyperfine registra tempo de relógio e pico de RAM em `results/<data>-<host>-s
 
 As consultas Go foram escritas à mão no estilo do sqlc e dispensam o binário do sqlc. As consultas Rust usam `sqlx::query_as` e `sqlx::query` em tempo de execução. O build dispensa o banco e a integração valida as consultas contra o esquema real. O ciclo completo inclui a espera pelas respostas do Postgres, que roda em outro processo. O contador de instruções do build e dos testes exclui o processo do banco.
 
+### Medição na note2 (2026-12-24)
+
+Intel i5-1135G7 parado e na tomada, processo preso a 4 das 8 threads, Go 1.27.4 e rustc 1.100.0. Foram duas rodadas, a segunda com a ordem das linguagens trocada, e a tabela traz a mediana das duas juntas: 10 execuções no `clean` e 20 nos outros ciclos. Os outros processos gastaram no máximo 0,21 CPU. Dados e método em [`results/2026-12-24-note2-service`](results/2026-12-24-note2-service).
+
+| ciclo | Go (s) | Rust (s) | Rust ÷ Go | diferença (s) |
+|---|---:|---:|---:|---:|
+| `clean`, com as dependências | 5.79 | 21.21 | 3.7 | 15.4 |
+| `noop` | 0.15 | 0.22 | 1.4 | 0.07 |
+| `incr`, testes da regra de preço | 0.18 | 0.59 | 3.2 | 0.40 |
+| `incr-test-all`, suíte completa | 0.43 | 0.89 | 2.1 | 0.46 |
+
+O que isso mostra:
+
+1. **O Go foi mais rápido nos quatro ciclos.** A mediana de cada ciclo mudou no máximo 5% entre as rodadas, bem menos que a distância entre as linguagens.
+2. **O que pesa é o build do zero**, o caso do CI sem cache: cerca de 15 s a mais por execução no Rust.
+3. **No ciclo de edição, a diferença fica abaixo de meio segundo.** Num serviço deste tamanho (5 rotas e menos de 500 linhas em cada linguagem, com testes), a compilação pesa pouco no caminho do ticket à produção.
+4. **Falta saber como a distância cresce com o tamanho do serviço.** O ciclo do serverust (13 crates, 61 binários de teste) custou 17,6 s, mas noutra máquina, com outras cargas e sem um equivalente em Go para comparar.
+
 ## Primeira rodada (2026-11-20)
 
 10 mil funções (`50x200`), notebook com 16 threads limitado a 4 núcleos pela fila de build, **com outras cargas rodando**: o tempo de relógio tem ruído alto (a variante `rust-llvm` foi de 2,6 s a 11,7 s no mesmo cenário). As instruções de CPU são o número mais estável. Dados brutos em [`results/2026-11-20-jaime-setup-50x200`](results/2026-11-20-jaime-setup-50x200).
@@ -225,7 +243,7 @@ Deixar o ciclo de compilação dos projetos Rust o mais perto possível de Go, P
 
 ### Próximos passos
 
-- Rodar `./lab.sh service-run` na note2 ociosa, via `frota rodar` ou SSH, e comparar Go e Rust nos quatro ciclos.
+- Medir como a distância entre Go e Rust cresce com o tamanho do serviço (mais módulos e mais testes) e quanto sobra dela no CI com as dependências em cache.
 - Aplicar o debuginfo reduzido nos projetos que o doctor aponta. O Sussurro já tem ([JaimeJunr/Sussurro#17](https://github.com/JaimeJunr/Sussurro/pull/17), mergeado em 2026-11-21); Switchyard, jira-hours, wasm-server-rust, homestead-kitchen e os projetos da empresa ainda não começaram.
 - Refazer a primeira rodada com a edição em um arquivo só, numa máquina parada.
 - Perfil (`-Zself-profile`) do rebuild incremental, para ver onde vão os 0,52 s de uma linha mudada no cenário sintético e os 0,8 a 2,5 s nos projetos reais, onde nem o front-end paralelo nem o Cranelift ajudam.

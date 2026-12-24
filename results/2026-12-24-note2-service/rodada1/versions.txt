@@ -1,0 +1,2 @@
+== go: go version go1.27.4 linux/amd64
+== rust-llvm: rustc 1.100.0 (0ef1bc386 2026-11-09)
