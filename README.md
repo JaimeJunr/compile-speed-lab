@@ -214,6 +214,18 @@ Context-engine, serverust e Switchyard na note2 (processo preso a 4 das 8 thread
 - **O Cranelift encurta o build do zero de 3% a 10%**, mais quanto maior o projeto, e não encurta o rebuild de uma linha.
 - **O Cranelift quebra o link com `aws-lc-rs` anterior a 1.18.2** (dependência comum do `rustls`): o serverust e o Switchyard só rodaram depois de `cargo update -p aws-lc-rs`.
 
+## Blood contra `cargo check` (2026-12-23)
+
+O [Blood](https://github.com/anomalyco/blood), linguagem lançada em 2026-12-22, diz checar uma edição muito mais rápido que o Rust. Repetimos o benchmark deles na note2. Dados e método em [`results/2026-12-23-note2-blood-check`](results/2026-12-23-note2-blood-check).
+
+| 1,04 milhão de linhas, 50 pacotes em fila | Blood | cargo |
+|---|---:|---:|
+| mudou o corpo de uma função no último pacote | 53 ms | 285 ms |
+| mudou o corpo de uma função no pacote do meio | 57 ms | 3.798 ms |
+
+- **A diferença é real, e o maior pedaço dela é a cascata do cargo**: mudar o corpo de uma função privada refaz todos os pacotes dependentes, 26 neste caso. A fila é o pior caso possível para o cargo.
+- **É o problema que o [Relink-Don't-Rebuild](https://github.com/rust-lang/rust/issues/158844) ataca no Rust.** Em 2026-12-23 a implementação ainda é um [PR em rascunho](https://github.com/rust-lang/rust/pull/156940), e o objetivo está [parado por falta de verba](https://github.com/rust-lang/goals/issues/843).
+
 ## Doctor
 
 `./doctor.py <projeto>...` lê `Cargo.toml`, `.cargo/config.toml`, `rust-toolchain` e os workflows do GitHub Actions e aponta o que deixa o build lento: CI com incremental ligado ou sem cache, debuginfo completo no dev, toolchain anterior ao lld padrão e crate grande demais. Cada item diz de onde vem a recomendação: medição deste laboratório ou documentação. Só lê arquivos. Os testes ficam em `tests/test_doctor.py` (`python3 -m unittest tests/test_doctor.py`).
@@ -244,6 +256,7 @@ Deixar o ciclo de compilação dos projetos Rust o mais perto possível de Go, P
 ### Próximos passos
 
 - Medir como a distância entre Go e Rust cresce com o tamanho do serviço (mais módulos e mais testes) e quanto sobra dela no CI com as dependências em cache.
+- Compilar o rustc do PR do Relink-Don't-Rebuild e rodar o `blood-check/bench.py` com ele, para ver quanto dos 3,8 s da edição no meio some.
 - Aplicar o debuginfo reduzido nos projetos que o doctor aponta. O Sussurro já tem ([JaimeJunr/Sussurro#17](https://github.com/JaimeJunr/Sussurro/pull/17), mergeado em 2026-11-21); Switchyard, jira-hours, wasm-server-rust, homestead-kitchen e os projetos da empresa ainda não começaram.
 - Refazer a primeira rodada com a edição em um arquivo só, numa máquina parada.
 - Perfil (`-Zself-profile`) do rebuild incremental, para ver onde vão os 0,52 s de uma linha mudada no cenário sintético e os 0,8 a 2,5 s nos projetos reais, onde nem o front-end paralelo nem o Cranelift ajudam.
