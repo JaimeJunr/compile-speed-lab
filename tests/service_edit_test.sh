@@ -5,6 +5,15 @@ LAB=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# Uma edição que falha em silêncio faria o cenário incr medir um build sem mudança.
+expect_refusal() {
+  local wanted=$1 message; shift
+  if message=$("$LAB/lab.sh" "$@" 2>&1) || [[ $message != *"$wanted"* ]]; then
+    echo "FALHOU '$*': recebido '$message', esperado recusa com '$wanted'"
+    exit 1
+  fi
+}
+
 fail=0
 for lang in go rust; do
   d="$tmp/$lang"
@@ -47,6 +56,15 @@ for lang in go rust; do
   diff -rq "$d.antes" "$d"
   "$LAB/lab.sh" _service-edit "$d" "$lang" revert
   diff -rq "$d.antes" "$d"
+  expect_refusal "recebido 'outra', esperado apply, revert ou next" _service-edit "$d" "$lang" outra
+  diff -rq "$d.antes" "$d"
+  sed -i 's| // EDIT-SERVICE$||' "$d/$file"
+  expect_refusal 'recebido 0, esperado 1 marcador' _service-edit "$d" "$lang" next
+  printf '// EDIT-SERVICE\n// EDIT-SERVICE\n' >> "$d/$file"
+  expect_refusal 'recebido 2, esperado 1 marcador' _service-edit "$d" "$lang" next
   echo "ok $lang: 3 edições distintas de uma linha em 1 de $files arquivos, aplicação e reversão idempotentes"
 done
+expect_refusal "recebido 'zig', esperado go ou rust" _service-edit "$tmp" zig apply
+expect_refusal "recebido 'outro', esperado clean, noop, incr ou incr-test-all" _service-cycle "$tmp" go outro
+echo "ok recusas: linguagem, ação, ciclo e marcador inválidos param com o valor recebido e o esperado"
 exit "$fail"
