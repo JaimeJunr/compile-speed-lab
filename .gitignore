@@ -1,1 +1,7 @@
 work/
+.env
+.env.*
+/services/go-items/bin
+/services/go-items/gocache*/
+/services/go-items/test-bin/
+/services/rust-items/target/
