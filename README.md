@@ -47,6 +47,51 @@ Jai ficou de fora: o compilador não é distribuído publicamente.
 
 Rode numa máquina parada: outras cargas mudam os números. `RUNS_CLEAN` e `RUNS_INCR` ajustam quantas vezes cada cenário roda.
 
+## Cenário de serviço real (Go x Rust)
+
+Os dois serviços usam o mesmo contrato REST com PostgreSQL 18. `POST /items` cadastra um item, `GET /items` lista por ID, `GET /items/{id}` consulta e `DELETE /items/{id}` exclui. `GET /health` verifica a conexão com o banco. Cada item tem `id`, `name`, `price_cents` e `created_at` (UTC). O cadastro valida nome e preço e aceita `quantity` opcional, com padrão 1. O desconto unitário é de 5% a partir de 5 unidades e de 10% a partir de 10 unidades, arredondado para baixo em centavos.
+
+As pilhas seguem as escolhas da skill `escolha-de-linguagem` para serviços HTTP pequenos. Go usa o roteamento da biblioteca padrão (`net/http`, padrões do ServeMux introduzidos no Go 1.22), `pgx/v5` para consultas e `goose` para migrações SQL incorporadas ao binário. Rust usa `axum` e `tokio` para HTTP assíncrono, `sqlx` para consultas e migrações incorporadas com `sqlx::migrate!`, `serde` para JSON e `thiserror` para erros tipados. A regra de preço e seus testes ficam no pacote `internal/pricing` em Go e na crate `rust-items-pricing` no workspace Cargo. O perfil `dev` fica na raiz do workspace, gera tabelas de linhas para seus membros e desativa o debuginfo das dependências externas.
+
+```bash
+./lab.sh service-verify
+./lab.sh service-run
+./lab.sh report AAAA-MM-DD-host-service
+```
+
+Pré-requisitos: Go 1.25.7 ou superior conforme o `go.mod`, Rust estável via `rustup`, Docker com Compose, `curl` e `jq`. Para medir, use o `hyperfine` 2. Os dois comandos criam um PostgreSQL descartável numa porta local escolhida pelo Docker e removem o contêiner e seu volume ao sair. Cada serviço aplica suas migrações no próprio banco, `items_go` ou `items_rust`, dentro do mesmo contêiner.
+
+`service-verify` roda as suítes e inicia os dois binários em sequência. Cada suíte faz 14 requisições em processo, sem abrir porta: Go chama o `ServeMux` com `httptest.NewRecorder`, e Rust chama o `Router` do Axum com `tower::ServiceExt::oneshot` e lê os corpos com `http-body-util`. Para rodar as suítes separadamente, use `go test -count=1 -v ./...` e `cargo +stable test --locked --workspace -- --nocapture` nos respectivos diretórios, com `DATABASE_URL` apontando para o banco de cada serviço. Com a variável ausente, as suítes informam que pularam a integração.
+
+O teste de contrato valida os status HTTP e compara o JSON, incluindo a persistência do ID e da data de criação em cada serviço. Na comparação entre serviços, só os IDs e datas gerados pelo banco são normalizados. Para `PUT /items`, o contrato verifica apenas o status HTTP 405. Duas diferenças entre as bibliotecas de JSON ficam deliberadamente fora do contrato. Numa chave duplicada do cadastro, Go conserva o último valor e Serde responde HTTP 400. Numa chave com outra caixa (`NAME` em vez de `name`), Go aceita e Serde responde HTTP 400. Para rodar só o contrato, passe os caminhos dos dois binários a `./services/contract_test.sh` e aponte `GO_DATABASE_URL` e `RUST_DATABASE_URL` para bancos de teste vazios. Na ausência de uma URL específica, o script usa `DATABASE_URL` para aquele serviço.
+
+- `clean` compila o serviço e os binários de teste do zero. Os módulos Go e as crates Rust são baixados antes com `go mod download` e `cargo fetch`, fora da medição. A biblioteca padrão já está compilada.
+- `noop` repete o build e a compilação dos testes com os caches quentes e sem editar o código.
+- `incr` troca uma condição do corpo da regra de preço por uma expressão equivalente, recompila o serviço e roda apenas os testes do pacote ou da crate de preço (`go test -count=1 ./internal/pricing` e `cargo +stable test -p rust-items-pricing`). Cada rodada muda uma linha em um único arquivo por linguagem e usa um texto inédito para forçar a recompilação no Go.
+- `incr-test-all` faz a mesma edição e roda também a integração HTTP com o Postgres.
+
+O Hyperfine registra tempo de relógio e pico de RAM em `results/<data>-<host>-service`. As instruções de CPU entram quando o kernel libera os contadores ao usuário (`kernel.perf_event_paranoid` até 2); sem eles, o relatório mostra `-` nessas colunas. A subida do Postgres, os downloads e a edição ficam fora da janela medida. Os caches e edições ficam em cópias descartáveis em `work/`. Use `RUNS_CLEAN` e `RUNS_INCR` para ajustar as repetições.
+
+As consultas Go foram escritas à mão no estilo do sqlc e dispensam o binário do sqlc. As consultas Rust usam `sqlx::query_as` e `sqlx::query` em tempo de execução. O build dispensa o banco e a integração valida as consultas contra o esquema real. O ciclo completo inclui a espera pelas respostas do Postgres, que roda em outro processo. O contador de instruções do build e dos testes exclui o processo do banco.
+
+### Medição na note2 (2026-12-24)
+
+Intel i5-1135G7 parado e na tomada, processo preso a 4 das 8 threads, Go 1.27.4 e rustc 1.100.0. Foram duas rodadas, a segunda com a ordem das linguagens trocada, e a tabela traz a mediana das duas juntas: 10 execuções no `clean` e 20 nos outros ciclos. Os outros processos gastaram no máximo 0,21 CPU. Dados e método em [`results/2026-12-24-note2-service`](results/2026-12-24-note2-service).
+
+| ciclo | Go (s) | Rust (s) | Rust ÷ Go | diferença (s) |
+|---|---:|---:|---:|---:|
+| `clean`, com as dependências | 5.79 | 21.21 | 3.7 | 15.4 |
+| `noop` | 0.15 | 0.22 | 1.4 | 0.07 |
+| `incr`, testes da regra de preço | 0.18 | 0.59 | 3.2 | 0.40 |
+| `incr-test-all`, suíte completa | 0.43 | 0.89 | 2.1 | 0.46 |
+
+O que isso mostra:
+
+1. **O Go foi mais rápido nos quatro ciclos.** A mediana de cada ciclo mudou no máximo 5% entre as rodadas, bem menos que a distância entre as linguagens.
+2. **O que pesa é o build do zero**, o caso do CI sem cache: cerca de 15 s a mais por execução no Rust.
+3. **No ciclo de edição, a diferença fica abaixo de meio segundo.** Num serviço deste tamanho (5 rotas e menos de 500 linhas em cada linguagem, com testes), a compilação pesa pouco no caminho do ticket à produção.
+4. **Falta saber como a distância cresce com o tamanho do serviço.** O ciclo do serverust (13 crates, 61 binários de teste) custou 17,6 s, mas noutra máquina, com outras cargas e sem um equivalente em Go para comparar.
+
 ## Primeira rodada (2026-11-20)
 
 10 mil funções (`50x200`), notebook com 16 threads limitado a 4 núcleos pela fila de build, **com outras cargas rodando**: o tempo de relógio tem ruído alto (a variante `rust-llvm` foi de 2,6 s a 11,7 s no mesmo cenário). As instruções de CPU são o número mais estável. Dados brutos em [`results/2026-11-20-jaime-setup-50x200`](results/2026-11-20-jaime-setup-50x200).
@@ -198,6 +243,7 @@ Deixar o ciclo de compilação dos projetos Rust o mais perto possível de Go, P
 
 ### Próximos passos
 
+- Medir como a distância entre Go e Rust cresce com o tamanho do serviço (mais módulos e mais testes) e quanto sobra dela no CI com as dependências em cache.
 - Aplicar o debuginfo reduzido nos projetos que o doctor aponta. O Sussurro já tem ([JaimeJunr/Sussurro#17](https://github.com/JaimeJunr/Sussurro/pull/17), mergeado em 2026-11-21); Switchyard, jira-hours, wasm-server-rust, homestead-kitchen e os projetos da empresa ainda não começaram.
 - Refazer a primeira rodada com a edição em um arquivo só, numa máquina parada.
 - Perfil (`-Zself-profile`) do rebuild incremental, para ver onde vão os 0,52 s de uma linha mudada no cenário sintético e os 0,8 a 2,5 s nos projetos reais, onde nem o front-end paralelo nem o Cranelift ajudam.
